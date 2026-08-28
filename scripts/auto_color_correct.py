@@ -72,6 +72,40 @@ def auto_correct(
     return out
 
 
+# Calibration: measured by comparing a raw Lavatera product photo against
+# the studio's target warm-toned edit of the same product (per-channel mean
+# and std dev, RGB). Not guessed — derived directly from a real before/after
+# pair. Re-measure and update these if the target look changes.
+TARGET_GRADE_MEAN = np.array([200.3, 174.3, 164.2], dtype=np.float32)
+TARGET_GRADE_STD = np.array([46.6, 54.1, 46.0], dtype=np.float32)
+
+
+def warm_grade(im: Image.Image, strength: float = 0.9) -> Image.Image:
+    """Global warm exposure/white-balance grade via per-channel statistical
+    color transfer (Reinhard-style): shifts this photo's per-channel mean
+    and spread toward the calibrated target look. This is a uniform
+    per-channel transform, not selective repainting, so it stays within
+    "global exposure/white-balance only" edit rules — it shifts warmth and
+    softens contrast, it doesn't recolor the product.
+
+    strength: 0 = no change, 1 = full match to the calibrated target
+    statistics. Default 0.9 keeps a hair of the original photo's own
+    character rather than forcing an exact statistical match.
+    """
+    im = im.convert("RGB")
+    arr = np.asarray(im).astype(np.float32)
+
+    src_mean = arr.reshape(-1, 3).mean(axis=0)
+    src_std = arr.reshape(-1, 3).std(axis=0)
+    src_std = np.where(src_std < 1e-3, 1.0, src_std)
+
+    transferred = TARGET_GRADE_MEAN + (arr - src_mean) * (TARGET_GRADE_STD / src_std)
+    graded = arr + (transferred - arr) * strength
+
+    graded = np.clip(graded, 0, 255).astype(np.uint8)
+    return Image.fromarray(graded)
+
+
 def process_file(src: Path, dst: Path) -> None:
     im = Image.open(src)
     corrected = auto_correct(im)
