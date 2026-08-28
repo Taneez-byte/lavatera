@@ -3,24 +3,27 @@
 auto_color_correct.py — free, deterministic color/lighting correction for product photos.
 
 No AI model, no API key, no per-image cost. Pure image-processing math:
-  1. Per-channel percentile stretch (auto white balance + auto levels) — fixes the
-     warm/yellow-cast indoor lighting and flat contrast in raw phone photos.
-  2. Gentle contrast, brightness, and saturation lift.
-  3. Light unsharp-mask sharpening for crispness in a product grid.
-
-This intentionally does NOT crop, resize, or change the background — it only
-corrects color and lighting, matching what "Color/lighting correction" was chosen
-to mean for the Notion → Shopify photo pipeline.
+  1. auto_correct(): per-channel percentile stretch (auto white balance + auto
+     levels), gentle contrast/brightness/saturation, unsharp-mask sharpening.
+  2. warm_grade(): global per-channel statistical color transfer, calibrated
+     against a real raw-vs-studio-graded before/after pair, to match the
+     Lavatera warm-toned look.
+  3. silk_finish(): softens fine woven-fabric texture into a smooth, satin-
+     like surface with a soft gloss glow — while keeping every product edge
+     and surface detail (bead highlights, sparkle) fully sharp.
 
 Usage:
     python3 auto_color_correct.py input.jpg output.jpg
+    python3 auto_color_correct.py input.jpg output.jpg --full   # warm_grade + silk_finish
     python3 auto_color_correct.py --dir raw_photos/ --out-dir edited_photos/
 
 Used as a library:
-    from auto_color_correct import auto_correct
+    from auto_color_correct import auto_correct, warm_grade, silk_finish
     from PIL import Image
-    corrected = auto_correct(Image.open("raw.jpg"))
-    corrected.save("edited.jpg", quality=92)
+    im = Image.open("raw.jpg")
+    im = warm_grade(im)
+    im = silk_finish(im)
+    im.save("edited.jpg", quality=95)
 """
 import argparse
 import sys
@@ -106,11 +109,80 @@ def warm_grade(im: Image.Image, strength: float = 0.9) -> Image.Image:
     return Image.fromarray(graded)
 
 
-def process_file(src: Path, dst: Path) -> None:
+def silk_finish(
+    im: Image.Image,
+    blur_sigma: float = 6.0,
+    edge_pre_blur: float = 3.0,
+    edge_threshold: float = 15.0,
+    dilate_px: int = 19,
+    mask_feather: float = 8.0,
+    glow_strength: float = 0.14,
+    glow_sigma: float = 45.0,
+) -> Image.Image:
+    """Softens fine woven-fabric texture into a smooth, satin-like surface and
+    adds a gentle overall gloss/glow — while keeping every product region
+    (not just its outline, its full silhouette including glossy interior
+    detail) fully sharp. Pure OpenCV/NumPy, no AI, no per-image cost.
+
+    Why this needs more than a simple edge-preserving filter: a plain
+    bilateral filter treats each thread of a fine weave as an "edge" to
+    preserve (its pixel-to-pixel gradient is just as strong as a real product
+    edge), so it barely smooths the weave at all. The fix used here:
+
+      1. Compute the Sobel gradient on a *pre-blurred* copy of the image.
+         Pre-blurring cancels out the weave's high-frequency oscillation
+         (neighboring threads alternate light/dark at a small, fixed period)
+         while a real product edge — a much larger, coherent tonal jump —
+         survives the same blur mostly intact. This alone separates "fine
+         texture" from "real edge" cleanly (measured ~7x gap in gradient
+         magnitude between fabric and bead-edge regions on a real photo).
+      2. Threshold that gradient to a binary edge mask, then dilate it. A raw
+         edge mask only marks *outlines* — bead interiors (glossy highlights,
+         sparkle) are locally smooth and would otherwise get blurred away
+         too, causing a hazy, soft-focus look on the product itself. Dilating
+         fills each outline into a solid blob covering the whole product
+         silhouette.
+      3. Feather the mask and blend: sharp original inside product regions,
+         a moderate Gaussian blur (which kills the weave) everywhere else.
+      4. Add a soft screen-blended glow for gloss/sheen.
+    """
+    import cv2
+
+    arr = np.asarray(im.convert("RGB")).astype(np.float32)
+    blurred = cv2.GaussianBlur(arr, (0, 0), sigmaX=blur_sigma)
+
+    gray = cv2.cvtColor(arr.astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gray_pre = cv2.GaussianBlur(gray, (0, 0), sigmaX=edge_pre_blur)
+    gx = cv2.Sobel(gray_pre, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray_pre, cv2.CV_32F, 0, 1, ksize=3)
+    grad = np.sqrt(gx**2 + gy**2)
+
+    binary = (grad > edge_threshold).astype(np.uint8) * 255
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px, dilate_px))
+    dilated = cv2.dilate(binary, kernel, iterations=1)
+
+    mask = dilated.astype(np.float32) / 255.0
+    mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=mask_feather)
+    mask3 = mask[:, :, None]
+
+    out = arr * mask3 + blurred * (1 - mask3)
+
+    glow_source = cv2.GaussianBlur(out, (0, 0), sigmaX=glow_sigma)
+    screen = 255.0 - (255.0 - out) * (255.0 - glow_source) / 255.0
+    out = out * (1 - glow_strength) + screen * glow_strength
+
+    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+
+
+def process_file(src: Path, dst: Path, full: bool = False) -> None:
     im = Image.open(src)
-    corrected = auto_correct(im)
+    if full:
+        result = warm_grade(im)
+        result = silk_finish(result)
+    else:
+        result = auto_correct(im)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    corrected.save(dst, quality=92)
+    result.save(dst, quality=95)
 
 
 def main() -> int:
@@ -119,6 +191,7 @@ def main() -> int:
     parser.add_argument("output", nargs="?", help="Output image file")
     parser.add_argument("--dir", help="Process every image in this directory instead")
     parser.add_argument("--out-dir", help="Output directory when using --dir")
+    parser.add_argument("--full", action="store_true", help="Use warm_grade + silk_finish instead of plain auto_correct")
     args = parser.parse_args()
 
     if args.dir:
@@ -133,7 +206,7 @@ def main() -> int:
             return 1
         for f in files:
             out_path = out_dir / f.name
-            process_file(f, out_path)
+            process_file(f, out_path, full=args.full)
             print(f"corrected: {f.name} -> {out_path}")
         return 0
 
@@ -141,7 +214,7 @@ def main() -> int:
         parser.print_help()
         return 1
 
-    process_file(Path(args.input), Path(args.output))
+    process_file(Path(args.input), Path(args.output), full=args.full)
     print(f"corrected: {args.input} -> {args.output}")
     return 0
 
