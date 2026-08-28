@@ -83,7 +83,14 @@ TARGET_GRADE_MEAN = np.array([200.3, 174.3, 164.2], dtype=np.float32)
 TARGET_GRADE_STD = np.array([46.6, 54.1, 46.0], dtype=np.float32)
 
 
-def warm_grade(im: Image.Image, strength: float = 0.9, sat_low: float = 40.0, sat_high: float = 100.0) -> Image.Image:
+def warm_grade(
+    im: Image.Image,
+    strength: float = 0.9,
+    sat_low: float = 40.0,
+    sat_high: float = 100.0,
+    val_low: float = 140.0,
+    val_high: float = 200.0,
+) -> Image.Image:
     """Warm exposure/white-balance grade via per-channel statistical color
     transfer (Reinhard-style), protected by product color.
 
@@ -96,15 +103,27 @@ def warm_grade(im: Image.Image, strength: float = 0.9, sat_low: float = 40.0, sa
     recoloring the brand's own edit rules forbid ("global exposure/white-
     balance only... do not recolour the product").
 
-    Fix: only grade low-saturation pixels (the plain cream/white backdrop
-    fabric and neutral tones) — anything with real color saturation (the
-    product's true hue) is protected and passes through unchanged. This is
-    a clean, robust split: measured background saturation ~9 (p90 ~38) vs.
-    product saturation ~160 on a real photo — no overlap in practice.
+    First fix (saturation-only) was still incomplete: a truly dark product
+    color (near-black polka dots) measures LOW saturation in HSV too — HSV
+    saturation is meaningless as darkness approaches zero — so those pixels
+    slipped through the "background" gate right alongside the actual pale
+    backdrop fabric and picked up the same warm/burgundy push. Confirmed on
+    a real photo: dark-dot pixels measured mean saturation ~52 (median 44),
+    overlapping the sat_low=40 threshold, while genuine backdrop fabric
+    measured ~7 — dark ≠ desaturated-in-the-safe-sense.
 
-    sat_low/sat_high (0-255 saturation scale): below sat_low = fully graded
-    (background), above sat_high = fully protected (product), linear ramp
-    between, spatially feathered so there's no hard seam.
+    Real fix: a pixel is only "background" (gradeable) if it is BOTH low
+    saturation AND bright — that's what plain cream/white backdrop fabric
+    actually looks like. Anything colorful (high saturation) OR dark (low
+    value) is protected, since neither is ever true of the backdrop.
+
+    sat_low/sat_high (0-255): below sat_low = colorless enough to grade,
+    above sat_high = protected as colorful, ramp between.
+    val_low/val_high (0-255): below val_low = dark enough to protect,
+    above val_high = bright enough to grade, ramp between.
+    A pixel is graded only to the extent it is BOTH low-saturation AND
+    high-value; protected (kept as original) otherwise. Feathered spatially
+    so there's no hard seam.
     strength: 0 = no change, 1 = full match to the calibrated target
     statistics, applied to the ungraded (background) portion only.
     """
@@ -114,8 +133,11 @@ def warm_grade(im: Image.Image, strength: float = 0.9, sat_low: float = 40.0, sa
     arr = rgb.astype(np.float32)
 
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV).astype(np.float32)
-    sat = hsv[:, :, 1]
-    protect = np.clip((sat - sat_low) / (sat_high - sat_low), 0, 1)
+    sat, val = hsv[:, :, 1], hsv[:, :, 2]
+
+    sat_protect = np.clip((sat - sat_low) / (sat_high - sat_low), 0, 1)
+    val_protect = np.clip((val_high - val) / (val_high - val_low), 0, 1)
+    protect = np.maximum(sat_protect, val_protect)
     protect = cv2.GaussianBlur(protect, (0, 0), sigmaX=3)
     apply_amount = (1 - protect) * strength
 
